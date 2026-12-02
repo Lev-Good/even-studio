@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { formatDate, formatPrice } from "../lib/format";
@@ -14,35 +14,86 @@ function initials(name: string) {
     .join("");
 }
 
-export default function Account() {
-  const { user, signIn, updateProfile, signOut, orders } = useStore();
-  const [form, setForm] = useState({ name: "", email: "", phone: "" });
-  const [error, setError] = useState("");
-  const [editing, setEditing] = useState(false);
-  const [profile, setProfile] = useState({
-    name: user?.name ?? "",
-    email: user?.email ?? "",
-    phone: user?.phone ?? "",
-  });
+const EMPTY_FORM = { name: "", email: "", password: "" };
 
-  const login = (event: FormEvent) => {
+export default function Account() {
+  const { account } = useStore();
+  const { profile, orders, signedIn, ready } = account;
+
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
+  const [form, setForm] = useState(EMPTY_FORM);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState({
+    name: profile?.name ?? "",
+    phone: profile?.phone ?? "",
+  });
+  const [editError, setEditError] = useState("");
+
+  useEffect(() => {
+    if (!profile) return;
+    setDraft({ name: profile.name, phone: profile.phone });
+  }, [profile]);
+
+  const patch = (next: Partial<typeof EMPTY_FORM>) =>
+    setForm((current) => ({ ...current, ...next }));
+
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
-    if (!form.name.trim() || !form.email.trim()) {
-      setError("צריך שם ואימייל כדי לפתוח אזור אישי");
+    setError("");
+
+    if (mode === "signup" && !form.name.trim()) {
+      setError("צריך שם כדי לפתוח חשבון");
       return;
     }
-    signIn(form);
-    setProfile(form);
-    setError("");
+    if (form.password.length < 6) {
+      setError("הסיסמה צריכה להיות באורך 6 תווים לפחות");
+      return;
+    }
+
+    setBusy(true);
+    const message =
+      mode === "signup"
+        ? await account.signUp(form)
+        : await account.signIn({
+            email: form.email,
+            password: form.password,
+          });
+    setBusy(false);
+
+    if (message) {
+      setError(message);
+      return;
+    }
+
+    setForm(EMPTY_FORM);
   };
 
-  const saveProfile = (event: FormEvent) => {
+  const saveProfile = async (event: FormEvent) => {
     event.preventDefault();
-    updateProfile(profile);
-    setEditing(false);
+    const message = await account.updateProfile({
+      name: draft.name.trim(),
+      phone: draft.phone.trim(),
+    });
+    setEditError(message ?? "");
+    if (!message) setEditing(false);
   };
 
-  if (!user) {
+  if (!ready) {
+    return (
+      <div className="page wrap">
+        <div className="empty-panel">
+          <p className="eyebrow">אזור אישי</p>
+          <h1 className="display page-title">טוען את החשבון…</h1>
+          <p className="muted">רגע אחד.</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!signedIn || !profile) {
     return (
       <div className="page wrap">
         <div className="auth">
@@ -50,57 +101,96 @@ export default function Account() {
             <p className="eyebrow">אזור אישי</p>
             <h1 className="display page-title">מקום משלכם</h1>
             <p className="muted auth__text">
-              כאן מרוכזות ההזמנות והפרטים שלכם. אין סיסמה ואין שרת — כל מה שנשמר
-              נמצא בדפדפן הזה בלבד.
+              חשבון אחד לכל המכשירים. הסל וההזמנות עוברים איתכם לטלפון, למחשב
+              ולטאבלט — ונשארים גם אם תנקו את הדפדפן.
             </p>
             <ul className="auth__list">
+              <li>הסל נשמר בחשבון ומחכה בכל מכשיר</li>
               <li>היסטוריית הזמנות מלאה</li>
               <li>פרטי משלוח שמורים לפעם הבאה</li>
-              <li>שמירת הפריטים בסל</li>
             </ul>
           </div>
 
-          <form className="auth__form" onSubmit={login}>
-            <p className="h3">כניסה / הרשמה</p>
-            <label className="field">
-              <span>שם מלא</span>
-              <input
-                value={form.name}
-                onChange={(event) =>
-                  setForm((current) => ({ ...current, name: event.target.value }))
-                }
-                placeholder="נועה כהן"
-                required
-              />
-            </label>
+          <form className="auth__form" onSubmit={submit}>
+            <div className="auth-tabs" role="tablist" aria-label="כניסה או הרשמה">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "signin"}
+                className={`auth-tab${mode === "signin" ? " is-active" : ""}`}
+                onClick={() => {
+                  setMode("signin");
+                  setError("");
+                }}
+              >
+                יש לי חשבון
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "signup"}
+                className={`auth-tab${mode === "signup" ? " is-active" : ""}`}
+                onClick={() => {
+                  setMode("signup");
+                  setError("");
+                }}
+              >
+                חשבון חדש
+              </button>
+            </div>
+
+            {mode === "signup" && (
+              <label className="field">
+                <span>שם מלא</span>
+                <input
+                  value={form.name}
+                  onChange={(event) => patch({ name: event.target.value })}
+                  placeholder="נועה כהן"
+                  autoComplete="name"
+                  required
+                />
+              </label>
+            )}
+
             <label className="field">
               <span>אימייל</span>
               <input
                 type="email"
                 value={form.email}
-                onChange={(event) =>
-                  setForm((current) => ({ ...current, email: event.target.value }))
-                }
+                onChange={(event) => patch({ email: event.target.value })}
                 placeholder="you@example.com"
+                autoComplete="email"
                 required
               />
             </label>
+
             <label className="field">
-              <span>טלפון (רשות)</span>
+              <span>סיסמה</span>
               <input
-                value={form.phone}
-                onChange={(event) =>
-                  setForm((current) => ({ ...current, phone: event.target.value }))
+                type="password"
+                value={form.password}
+                onChange={(event) => patch({ password: event.target.value })}
+                placeholder="••••••••"
+                autoComplete={
+                  mode === "signup" ? "new-password" : "current-password"
                 }
-                placeholder="050-0000000"
+                minLength={6}
+                required
               />
             </label>
+
             {error && <p className="form-error">{error}</p>}
-            <button type="submit" className="btn btn--full">
-              כניסה לאזור האישי
+
+            <button type="submit" className="btn btn--full" disabled={busy}>
+              {busy
+                ? "בודקים…"
+                : mode === "signup"
+                  ? "פתיחת חשבון"
+                  : "כניסה לאזור האישי"}
             </button>
             <p className="fineprint">
-              הפרטים נשמרים מקומית בדפדפן. ניקוי נתוני האתר ימחק אותם.
+              החשבון מאומת מול Supabase. אם נדרש אישור אימייל, נשלח אליכם קישור
+              ללחיצה.
             </p>
           </form>
         </div>
@@ -113,38 +203,32 @@ export default function Account() {
       <header className="wrap page-head">
         <div>
           <p className="eyebrow">אזור אישי</p>
-          <h1 className="display page-title">שלום, {user.name.split(" ")[0]}</h1>
+          <h1 className="display page-title">שלום, {profile.name.split(" ")[0]}</h1>
         </div>
         <p className="page-head__lede">
           {orders.length > 0
-            ? `${orders.length} הזמנות שמורות באזור הזה.`
+            ? `${orders.length} הזמנות שמורות בחשבון.`
             : "עוד לא ביצעתם הזמנה — הסדרה הנוכחית מחכה."}
         </p>
       </header>
 
       <div className="wrap account-grid">
         <aside className="account-card">
-          <div className="account-card__avatar">{initials(user.name) || "א"}</div>
+          <div className="account-card__avatar">
+            {initials(profile.name) || "א"}
+          </div>
 
           {editing ? (
             <form className="account-card__form" onSubmit={saveProfile}>
               <label className="field">
                 <span>שם</span>
                 <input
-                  value={profile.name}
+                  value={draft.name}
                   onChange={(event) =>
-                    setProfile((current) => ({ ...current, name: event.target.value }))
-                  }
-                  required
-                />
-              </label>
-              <label className="field">
-                <span>אימייל</span>
-                <input
-                  type="email"
-                  value={profile.email}
-                  onChange={(event) =>
-                    setProfile((current) => ({ ...current, email: event.target.value }))
+                    setDraft((current) => ({
+                      ...current,
+                      name: event.target.value,
+                    }))
                   }
                   required
                 />
@@ -152,12 +236,17 @@ export default function Account() {
               <label className="field">
                 <span>טלפון</span>
                 <input
-                  value={profile.phone}
+                  value={draft.phone}
                   onChange={(event) =>
-                    setProfile((current) => ({ ...current, phone: event.target.value }))
+                    setDraft((current) => ({
+                      ...current,
+                      phone: event.target.value,
+                    }))
                   }
                 />
               </label>
+              <p className="muted small">{profile.email}</p>
+              {editError && <p className="form-error">{editError}</p>}
               <div className="account-card__actions">
                 <button type="submit" className="btn btn--small">
                   שמירה
@@ -165,7 +254,11 @@ export default function Account() {
                 <button
                   type="button"
                   className="link"
-                  onClick={() => setEditing(false)}
+                  onClick={() => {
+                    setDraft({ name: profile.name, phone: profile.phone });
+                    setEditError("");
+                    setEditing(false);
+                  }}
                 >
                   ביטול
                 </button>
@@ -173,28 +266,25 @@ export default function Account() {
             </form>
           ) : (
             <>
-              <p className="account-card__name">{user.name}</p>
-              <p className="muted small">{user.email}</p>
-              <p className="muted small">{user.phone || "ללא טלפון"}</p>
+              <p className="account-card__name">{profile.name}</p>
+              <p className="muted small">{profile.email}</p>
+              <p className="muted small">{profile.phone || "ללא טלפון"}</p>
               <p className="account-card__joined">
-                חברים מאז {formatDate(user.joinedAt)}
+                חברים מאז {formatDate(profile.joinedAt)}
               </p>
               <div className="account-card__actions">
                 <button
                   type="button"
                   className="link"
-                  onClick={() => {
-                    setProfile({
-                      name: user.name,
-                      email: user.email,
-                      phone: user.phone,
-                    });
-                    setEditing(true);
-                  }}
+                  onClick={() => setEditing(true)}
                 >
                   עריכת פרטים
                 </button>
-                <button type="button" className="link" onClick={signOut}>
+                <button
+                  type="button"
+                  className="link"
+                  onClick={() => void account.signOut()}
+                >
                   התנתקות
                 </button>
               </div>
@@ -229,7 +319,9 @@ export default function Account() {
                     <div className="order__head">
                       <div>
                         <p className="order__id">{order.id}</p>
-                        <p className="muted small">{formatDate(order.createdAt)}</p>
+                        <p className="muted small">
+                          {formatDate(order.createdAt)}
+                        </p>
                       </div>
                       <span className="status">{order.status}</span>
                     </div>
@@ -247,7 +339,9 @@ export default function Account() {
                       ))}
                     </div>
                     <div className="order__foot">
-                      <span className="muted small">{order.customer.address}</span>
+                      <span className="muted small">
+                        {order.customer.address}
+                      </span>
                       <strong>{formatPrice(order.total)}</strong>
                     </div>
                   </article>

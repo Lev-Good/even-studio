@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { formatPrice } from "../lib/format";
@@ -17,7 +17,7 @@ export default function Cart() {
     setQty,
     removeFromCart,
     placeOrder,
-    user,
+    account,
     notify,
   } = useStore();
 
@@ -26,11 +26,22 @@ export default function Cart() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState<Customer>({
-    name: user?.name ?? "",
-    email: user?.email ?? "",
-    phone: user?.phone ?? "",
+    name: account.profile?.name ?? "",
+    email: account.profile?.email ?? "",
+    phone: account.profile?.phone ?? "",
     address: "",
   });
+
+  useEffect(() => {
+    const profile = account.profile;
+    if (!profile) return;
+    setForm((current) => ({
+      ...current,
+      name: current.name || profile.name,
+      email: current.email || profile.email,
+      phone: current.phone || profile.phone,
+    }));
+  }, [account.profile]);
 
   const lines = cart.flatMap((line) => {
     const product = products.find((item) => item.id === line.productId);
@@ -241,8 +252,8 @@ export default function Cart() {
                 </label>
                 {error && <p className="form-error">{error}</p>}
                 <p className="checkout-form__note">
-                  ההזמנה נשלחת לסטודיו ונשמרת גם באזור האישי בדפדפן הזה. אין
-                  סליקה אמיתית — זו הזמנת דמו.
+                  ההזמנה נשלחת לסטודיו. מחוברים — היא תופיע באזור האישי בכל
+                  מכשיר; אחרת היא נשמרת בדפדפן הזה. אין סליקה אמיתית.
                 </p>
                 <button type="button" className="link" onClick={() => setStage("cart")}>
                   חזרה לסל

@@ -37,7 +37,7 @@ export type Order = {
   status: string;
 };
 
-export type User = {
+export type Profile = {
   name: string;
   email: string;
   phone: string;
@@ -45,6 +45,28 @@ export type User = {
 };
 
 export type OrderResult = { order?: Order; error?: string };
+
+type AccountValue = {
+  ready: boolean;
+  signedIn: boolean;
+  profile: Profile | null;
+  orders: Order[];
+  ordersReady: boolean;
+  signUp: (input: {
+    name: string;
+    email: string;
+    password: string;
+  }) => Promise<string | null>;
+  signIn: (input: {
+    email: string;
+    password: string;
+  }) => Promise<string | null>;
+  updateProfile: (patch: {
+    name?: string;
+    phone?: string;
+  }) => Promise<string | null>;
+  signOut: () => Promise<void>;
+};
 
 type AdminValue = {
   ready: boolean;
@@ -59,12 +81,12 @@ type AdminValue = {
 
 const KEYS = {
   cart: "even.cart.v1",
-  user: "even.user.v1",
-  orders: "even.orders.v1",
+  guestOrders: "even.guest.orders.v1",
 };
 
 const PRODUCT_COLUMNS =
   "id, name, price, category, image, description, material, dimensions, stock, visible, featured, created_at";
+const ORDER_COLUMNS = "id, created_at, items, total, customer, status";
 
 type ProductRow = {
   id: string;
@@ -81,6 +103,15 @@ type ProductRow = {
   created_at: string;
 };
 
+type OrderRow = {
+  id: string;
+  created_at: string;
+  items: OrderItem[];
+  total: number | string;
+  customer: Customer;
+  status: string;
+};
+
 function toProduct(row: ProductRow): Product {
   return {
     id: row.id,
@@ -94,6 +125,17 @@ function toProduct(row: ProductRow): Product {
     stock: row.stock,
     visible: row.visible,
     featured: row.featured,
+  };
+}
+
+function toOrder(row: OrderRow): Order {
+  return {
+    id: row.id,
+    createdAt: row.created_at,
+    items: row.items,
+    total: Number(row.total),
+    customer: row.customer,
+    status: row.status,
   };
 }
 
@@ -115,6 +157,14 @@ function write(key: string, value: unknown) {
   }
 }
 
+function mergeCarts(first: CartLine[], second: CartLine[]): CartLine[] {
+  const map = new Map<string, number>();
+  for (const line of [...second, ...first]) {
+    map.set(line.productId, (map.get(line.productId) ?? 0) + line.qty);
+  }
+  return Array.from(map, ([productId, qty]) => ({ productId, qty }));
+}
+
 function orderError(message: string) {
   const code = message.split(":")[0];
   switch (code) {
@@ -133,6 +183,29 @@ function orderError(message: string) {
   }
 }
 
+function authError(message: string) {
+  const text = message.toLowerCase();
+  if (text.includes("invalid login") || text.includes("invalid credentials")) {
+    return "האימייל או הסיסמה לא נכונים";
+  }
+  if (text.includes("already registered") || text.includes("already been registered")) {
+    return "כבר יש חשבון עם האימייל הזה — נסו להתחבר";
+  }
+  if (text.includes("password should be") || text.includes("password is too short")) {
+    return "הסיסמה קצרה מדי — לפחות 6 תווים";
+  }
+  if (text.includes("email not confirmed")) {
+    return "האימייל עוד לא אושר. בדקו את תיבת הדואר ולחצו על הקישור.";
+  }
+  if (text.includes("rate limit") || text.includes("too many")) {
+    return "יותר מדי ניסיונות. נסו שוב בעוד רגע.";
+  }
+  if (text.includes("invalid format") || text.includes("email")) {
+    return "כתובת האימייל לא נראית תקינה.";
+  }
+  return "לא הצלחנו להשלים את הפעולה. נסו שוב.";
+}
+
 type StoreValue = {
   products: Product[];
   productsReady: boolean;
@@ -146,11 +219,7 @@ type StoreValue = {
   setQty: (productId: string, qty: number) => void;
   removeFromCart: (productId: string) => void;
   clearCart: () => void;
-  user: User | null;
-  signIn: (input: { name: string; email: string; phone: string }) => void;
-  updateProfile: (patch: Partial<User>) => void;
-  signOut: () => void;
-  orders: Order[];
+  account: AccountValue;
   placeOrder: (customer: Customer) => Promise<OrderResult>;
   admin: AdminValue;
   toast: string | null;
@@ -163,20 +232,22 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   // First paint uses the baked-in catalogue; the fetch below replaces it.
   const [products, setProducts] = useState<Product[]>(seedProducts);
   const [productsReady, setProductsReady] = useState(false);
-  const [cart, setCart] = useState<CartLine[]>(() => read(KEYS.cart, []));
-  const [user, setUser] = useState<User | null>(() => read(KEYS.user, null));
-  const [orders, setOrders] = useState<Order[]>(() => read(KEYS.orders, []));
+  const [cart, setCart] = useState<CartLine[]>([]);
+  const [cartReady, setCartReady] = useState(false);
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [orders, setOrders] = useState<Order[]>([]);
+  const [ordersReady, setOrdersReady] = useState(false);
+  const [sessionUserId, setSessionUserId] = useState<string | null>(null);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
   const [adminOrders, setAdminOrders] = useState<Order[]>([]);
   const [adminOrdersReady, setAdminOrdersReady] = useState(false);
-  const [adminSession, setAdminSession] = useState(false);
-  const [adminEmail, setAdminEmail] = useState<string | null>(null);
-  const [authReady, setAuthReady] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const toastTimer = useRef<number | undefined>(undefined);
 
-  useEffect(() => write(KEYS.cart, cart), [cart]);
-  useEffect(() => write(KEYS.user, user), [user]);
-  useEffect(() => write(KEYS.orders, orders), [orders]);
+  const toastTimer = useRef<number | undefined>(undefined);
+  const cartTimer = useRef<number | undefined>(undefined);
+
   useEffect(() => () => window.clearTimeout(toastTimer.current), []);
 
   const notify = useCallback((message: string) => {
@@ -198,51 +269,166 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const refreshOrders = useCallback(async () => {
     const { data, error } = await supabase
       .from("orders")
-      .select("id, created_at, items, total, customer, status")
+      .select(ORDER_COLUMNS)
       .order("created_at", { ascending: false });
     if (error) return;
-    setAdminOrders(
-      (data as Record<string, unknown>[]).map((row) => ({
-        id: row.id as string,
-        createdAt: row.created_at as string,
-        items: row.items as OrderItem[],
-        total: Number(row.total),
-        customer: row.customer as Customer,
-        status: row.status as string,
-      })),
-    );
+    setAdminOrders((data as OrderRow[]).map(toOrder));
     setAdminOrdersReady(true);
   }, []);
 
+  const loadAccount = useCallback(
+    async (user: {
+      id: string;
+      email?: string;
+      user_metadata?: Record<string, unknown>;
+    }) => {
+      // A guest cart that waited in this browser joins the account.
+      const guestCart = read(KEYS.cart, []);
+
+      const [cartRow, profileRow] = await Promise.all([
+        supabase.from("carts").select("items").eq("user_id", user.id).maybeSingle(),
+        supabase
+          .from("customers")
+          .select("name, email, phone, joined_at")
+          .eq("user_id", user.id)
+          .maybeSingle(),
+      ]);
+
+      if (profileRow.data) {
+        setProfile({
+          name: profileRow.data.name,
+          email: profileRow.data.email,
+          phone: profileRow.data.phone,
+          joinedAt: profileRow.data.joined_at,
+        });
+      } else {
+        const fallbackName = String(
+          user.user_metadata?.name ?? user.email?.split("@")[0] ?? "אורח",
+        );
+        const email = user.email ?? "";
+        await supabase
+          .from("customers")
+          .upsert({ user_id: user.id, name: fallbackName, email, phone: "" });
+        setProfile({
+          name: fallbackName,
+          email,
+          phone: "",
+          joinedAt: new Date().toISOString(),
+        });
+      }
+
+      const remote = (cartRow.data?.items ?? []) as CartLine[];
+      setCart(mergeCarts(guestCart, remote));
+      setCartReady(true);
+      try {
+        window.localStorage.removeItem(KEYS.cart);
+      } catch {
+        /* ignore */
+      }
+
+      const { data: orderRows, error: ordersError } = await supabase
+        .from("orders")
+        .select(ORDER_COLUMNS)
+        .order("created_at", { ascending: false });
+
+      setOrders(ordersError ? [] : (orderRows as OrderRow[]).map(toOrder));
+      setOrdersReady(true);
+    },
+    [],
+  );
+
   useEffect(() => {
     void loadProducts();
-
-    supabase.auth.getSession().then(({ data }) => {
-      setAdminSession(Boolean(data.session));
-      setAdminEmail(data.session?.user.email ?? null);
-      setAuthReady(true);
-    });
-
-    const { data: subscription } = supabase.auth.onAuthStateChange(
-      (_event, session) => {
-        setAdminSession(Boolean(session));
-        setAdminEmail(session?.user.email ?? null);
-        setAuthReady(true);
-      },
-    );
-
-    return () => subscription.subscription.unsubscribe();
   }, [loadProducts]);
 
   useEffect(() => {
-    if (adminSession) {
-      void refreshOrders();
-      void loadProducts();
-    } else {
+    let alive = true;
+
+    const bootstrap = async (sessionUserIdValue: string | null, user?: {
+      id: string;
+      email?: string;
+      user_metadata?: Record<string, unknown>;
+    }) => {
+      if (!alive) return;
+
+      setSessionUserId(sessionUserIdValue);
+      setAdminEmail(user?.email ?? null);
+      setAuthReady(true);
+
+      if (!user) {
+        setIsAdmin(false);
+        setProfile(null);
+        setOrders(read(KEYS.guestOrders, []));
+        setOrdersReady(true);
+        setCart(read(KEYS.cart, []));
+        setCartReady(true);
+        setAdminOrders([]);
+        setAdminOrdersReady(false);
+        return;
+      }
+
+      const { data: adminRow } = await supabase
+        .from("admins")
+        .select("user_id")
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (!alive) return;
+      setIsAdmin(Boolean(adminRow));
+
+      await loadAccount(user);
+    };
+
+    const { data: subscription } = supabase.auth.onAuthStateChange(
+      (event, session) => {
+        if (event === "INITIAL_SESSION") return;
+        void bootstrap(session?.user.id ?? null, session?.user);
+      },
+    );
+
+    void supabase.auth.getSession().then(({ data }) => {
+      void bootstrap(data.session?.user.id ?? null, data.session?.user);
+    });
+
+    return () => {
+      alive = false;
+      subscription.subscription.unsubscribe();
+    };
+  }, [loadAccount]);
+
+  useEffect(() => {
+    if (!isAdmin) {
       setAdminOrders([]);
       setAdminOrdersReady(false);
+      return;
     }
-  }, [adminSession, refreshOrders, loadProducts]);
+    void refreshOrders();
+  }, [isAdmin, refreshOrders]);
+
+  // Guests keep the cart in this browser; signed-in customers keep it in Postgres.
+  useEffect(() => {
+    if (!cartReady) return;
+
+    if (!sessionUserId) {
+      write(KEYS.cart, cart);
+      return;
+    }
+
+    window.clearTimeout(cartTimer.current);
+    cartTimer.current = window.setTimeout(() => {
+      void supabase.from("carts").upsert({
+        user_id: sessionUserId,
+        items: cart,
+        updated_at: new Date().toISOString(),
+      });
+    }, 300);
+
+    return () => window.clearTimeout(cartTimer.current);
+  }, [cart, cartReady, sessionUserId]);
+
+  useEffect(() => {
+    if (sessionUserId || !ordersReady) return;
+    write(KEYS.guestOrders, orders);
+  }, [orders, ordersReady, sessionUserId]);
 
   const addProduct = useCallback(
     async (input: Omit<Product, "id">) => {
@@ -257,8 +443,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         return false;
       }
 
-      const product = toProduct(data as ProductRow);
-      setProducts((current) => [product, ...current]);
+      setProducts((current) => [toProduct(data as ProductRow), ...current]);
       return true;
     },
     [notify],
@@ -341,31 +526,87 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const clearCart = useCallback(() => setCart([]), []);
 
-  const signIn = useCallback(
-    (input: { name: string; email: string; phone: string }) => {
-      setUser((current) => ({
-        name: input.name.trim(),
+  const signUp = useCallback(
+    async (input: { name: string; email: string; password: string }) => {
+      const { data, error } = await supabase.auth.signUp({
         email: input.email.trim(),
-        phone: input.phone.trim(),
-        joinedAt: current?.joinedAt ?? new Date().toISOString(),
-      }));
+        password: input.password,
+        options: { data: { name: input.name.trim() } },
+      });
+
+      if (error) return authError(error.message);
+
+      if (!data.session) {
+        return `שלחנו קישור אישור ל-${input.email.trim()}. אחרי לחיצה עליו תוכלו להתחבר.`;
+      }
+
+      if (data.user) {
+        await supabase.from("customers").upsert({
+          user_id: data.user.id,
+          name: input.name.trim(),
+          email: input.email.trim(),
+        });
+      }
+
+      return null;
     },
     [],
   );
 
-  const updateProfile = useCallback((patch: Partial<User>) => {
-    setUser((current) => (current ? { ...current, ...patch } : current));
-  }, []);
+  const signIn = useCallback(
+    async (input: { email: string; password: string }) => {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: input.email.trim(),
+        password: input.password,
+      });
+      if (error) return authError(error.message);
+      return null;
+    },
+    [],
+  );
 
-  const signOut = useCallback(() => setUser(null), []);
+  const updateProfile = useCallback(
+    async (patch: { name?: string; phone?: string }) => {
+      if (!sessionUserId) return "צריך להתחבר קודם";
+
+      const { error } = await supabase
+        .from("customers")
+        .update({ ...patch, updated_at: new Date().toISOString() })
+        .eq("user_id", sessionUserId);
+
+      if (error) return "העדכון לא נשמר. נסו שוב.";
+
+      setProfile((current) => (current ? { ...current, ...patch } : current));
+      return null;
+    },
+    [sessionUserId],
+  );
+
+  const signOut = useCallback(async () => {
+    await supabase.auth.signOut();
+  }, []);
 
   const adminSignIn = useCallback(
     async (email: string, password: string) => {
-      const { error } = await supabase.auth.signInWithPassword({
+      const { data, error } = await supabase.auth.signInWithPassword({
         email: email.trim(),
         password,
       });
-      if (error) return "פרטי הכניסה לא נכונים";
+
+      if (error || !data.user) return authError(error?.message ?? "");
+
+      const { data: adminRow } = await supabase
+        .from("admins")
+        .select("user_id")
+        .eq("user_id", data.user.id)
+        .maybeSingle();
+
+      if (!adminRow) {
+        await supabase.auth.signOut();
+        return "החשבון הזה אינו מורשה לניהול החנות";
+      }
+
+      setIsAdmin(true);
       return null;
     },
     [],
@@ -373,8 +614,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const adminSignOut = useCallback(async () => {
     await supabase.auth.signOut();
-    setAdminOrders([]);
-    setAdminOrdersReady(false);
   }, []);
 
   const cartCount = useMemo(
@@ -400,11 +639,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
       if (items.length === 0) return { error: "הסל ריק." };
 
-      const { data: session } = await supabase.auth.getUser();
+      // The server reads the customer from the session token, never from here.
       const { data, error } = await supabase.rpc("place_order", {
         p_customer: customer,
         p_items: items,
-        p_user: session.user?.id ?? null,
       });
 
       if (error || !data) {
@@ -416,26 +654,43 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setOrders((current) => [order, ...current]);
       setCart([]);
       void loadProducts();
-      if (adminSession) void refreshOrders();
-
-      if (!user && customer.email) {
-        setUser({
-          name: customer.name,
-          email: customer.email,
-          phone: customer.phone,
-          joinedAt: new Date().toISOString(),
-        });
-      }
+      if (isAdmin) void refreshOrders();
 
       return { order };
     },
-    [cart, user, adminSession, loadProducts, refreshOrders],
+    [cart, isAdmin, loadProducts, refreshOrders],
+  );
+
+  const account = useMemo<AccountValue>(
+    () => ({
+      ready: authReady && cartReady,
+      signedIn: Boolean(sessionUserId),
+      profile,
+      orders,
+      ordersReady,
+      signUp,
+      signIn,
+      updateProfile,
+      signOut,
+    }),
+    [
+      authReady,
+      cartReady,
+      sessionUserId,
+      profile,
+      orders,
+      ordersReady,
+      signUp,
+      signIn,
+      updateProfile,
+      signOut,
+    ],
   );
 
   const admin = useMemo<AdminValue>(
     () => ({
       ready: authReady,
-      signedIn: adminSession,
+      signedIn: isAdmin,
       email: adminEmail,
       signIn: adminSignIn,
       signOut: adminSignOut,
@@ -445,7 +700,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }),
     [
       authReady,
-      adminSession,
+      isAdmin,
       adminEmail,
       adminSignIn,
       adminSignOut,
@@ -469,11 +724,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setQty,
       removeFromCart,
       clearCart,
-      user,
-      signIn,
-      updateProfile,
-      signOut,
-      orders,
+      account,
       placeOrder,
       admin,
       toast,
@@ -492,11 +743,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setQty,
       removeFromCart,
       clearCart,
-      user,
-      signIn,
-      updateProfile,
-      signOut,
-      orders,
+      account,
       placeOrder,
       admin,
       toast,
