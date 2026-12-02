@@ -32,6 +32,8 @@ function ProductEditor({
 }) {
   const [draft, setDraft] = useState<Product>(initial ?? blankProduct());
   const [error, setError] = useState("");
+  const { uploadProductImage } = useStore();
+  const [uploading, setUploading] = useState(false);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -43,6 +45,19 @@ function ProductEditor({
 
   const patch = (next: Partial<Product>) =>
     setDraft((current) => ({ ...current, ...next }));
+
+  const uploadFile = async (file: File | undefined) => {
+    if (!file) return;
+    setError("");
+    setUploading(true);
+    const result = await uploadProductImage(file);
+    setUploading(false);
+    if (result.error) {
+      setError(result.error);
+      return;
+    }
+    if (result.url) patch({ image: result.url });
+  };
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -161,6 +176,36 @@ function ProductEditor({
 
           <div className="field">
             <span>תמונה</span>
+
+            <label className={`upload${uploading ? " is-busy" : ""}`}>
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                disabled={uploading}
+                onChange={(event) => {
+                  void uploadFile(event.target.files?.[0]);
+                  event.target.value = "";
+                }}
+              />
+              <span className="upload__icon" aria-hidden="true">
+                ↑
+              </span>
+              <span className="upload__text">
+                <span className="upload__title">
+                  {uploading ? "מעלים תמונה…" : "העלאת תמונה חדשה"}
+                </span>
+                <span className="upload__note">
+                  JPEG, PNG או WebP · נדחסת אוטומטית ונשמרת בחנות
+                </span>
+              </span>
+            </label>
+
+            {draft.image && (
+              <div className="upload-preview">
+                <img src={draft.image} alt="תצוגה מקדימה של תמונת המוצר" />
+              </div>
+            )}
+
             <div className="image-picker">
               {productImages.map((image) => (
                 <button
@@ -461,7 +506,8 @@ export default function Admin() {
 
         <p className="fineprint admin-footnote">
           הכניסה לניהול מאומתת מול Supabase, וכל שמירה נבדקת מחדש מול בסיס
-          הנתונים. הקריאה בקטלוג פתוחה לכולם.
+          הנתונים. תמונות חדשות נדחסות ונשמרות ב-Supabase Storage, ומשם הן
+          מוגשות לכל גולש ולכל מכשיר. הקריאה בקטלוג פתוחה לכולם.
         </p>
       </div>
 

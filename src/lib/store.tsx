@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { seedProducts, type Product } from "../data/products";
+import { prepareImage } from "./image";
 import { supabase } from "./supabase";
 
 export type CartLine = { productId: string; qty: number };
@@ -220,6 +221,7 @@ type StoreValue = {
   removeFromCart: (productId: string) => void;
   clearCart: () => void;
   account: AccountValue;
+  uploadProductImage: (file: File) => Promise<{ url?: string; error?: string }>;
   placeOrder: (customer: Customer) => Promise<OrderResult>;
   admin: AdminValue;
   toast: string | null;
@@ -528,24 +530,37 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const signUp = useCallback(
     async (input: { name: string; email: string; password: string }) => {
-      const { data, error } = await supabase.auth.signUp({
-        email: input.email.trim(),
+      const email = input.email.trim();
+      const name = input.name.trim();
+
+      // Existing accounts go straight in through this tab too.
+      const attempt = await supabase.auth.signInWithPassword({
+        email,
         password: input.password,
-        options: { data: { name: input.name.trim() } },
       });
+      if (!attempt.error) return null;
 
-      if (error) return authError(error.message);
+      const created = await supabase.auth.signUp({
+        email,
+        password: input.password,
+        options: { data: { name } },
+      });
+      if (created.error) return authError(created.error.message);
 
-      if (!data.session) {
-        return `שלחנו קישור אישור ל-${input.email.trim()}. אחרי לחיצה עליו תוכלו להתחבר.`;
+      // The database confirms new accounts on insert, so this sign-in is the
+      // whole verification step — no email round trip.
+      const session = await supabase.auth.signInWithPassword({
+        email,
+        password: input.password,
+      });
+      if (session.error) {
+        return "כבר יש חשבון עם האימייל הזה. עברו ל'יש לי חשבון' ונסו שוב.";
       }
 
-      if (data.user) {
-        await supabase.from("customers").upsert({
-          user_id: data.user.id,
-          name: input.name.trim(),
-          email: input.email.trim(),
-        });
+      if (session.data.user) {
+        await supabase
+          .from("customers")
+          .upsert({ user_id: session.data.user.id, name, email });
       }
 
       return null;
@@ -585,6 +600,40 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const signOut = useCallback(async () => {
     await supabase.auth.signOut();
   }, []);
+
+  const uploadProductImage = useCallback(
+    async (file: File) => {
+      if (!isAdmin) return { error: "רק חשבון המנהל יכול להעלות תמונות" };
+
+      try {
+        const blob = await prepareImage(file);
+        const path = `products/${Date.now().toString(36)}-${Math.random()
+          .toString(36)
+          .slice(2, 6)}.jpg`;
+
+        const { error } = await supabase.storage
+          .from("product-images")
+          .upload(path, blob, {
+            contentType: "image/jpeg",
+            cacheControl: "31536000",
+          });
+
+        if (error) return { error: "ההעלאה נכשלה. נסו שוב." };
+
+        const { data } = supabase.storage
+          .from("product-images")
+          .getPublicUrl(path);
+
+        return { url: data.publicUrl };
+      } catch (error) {
+        return {
+          error:
+            error instanceof Error ? error.message : "ההעלאה נכשלה. נסו שוב.",
+        };
+      }
+    },
+    [isAdmin],
+  );
 
   const adminSignIn = useCallback(
     async (email: string, password: string) => {
@@ -725,6 +774,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       removeFromCart,
       clearCart,
       account,
+      uploadProductImage,
       placeOrder,
       admin,
       toast,
@@ -744,6 +794,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       removeFromCart,
       clearCart,
       account,
+      uploadProductImage,
       placeOrder,
       admin,
       toast,
