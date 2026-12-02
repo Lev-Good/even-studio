@@ -9,6 +9,7 @@ import {
 } from "react";
 import type { ReactNode } from "react";
 import { seedProducts, type Product } from "../data/products";
+import { supabase } from "./supabase";
 
 export type CartLine = { productId: string; qty: number };
 
@@ -43,12 +44,58 @@ export type User = {
   joinedAt: string;
 };
 
+export type OrderResult = { order?: Order; error?: string };
+
+type AdminValue = {
+  ready: boolean;
+  signedIn: boolean;
+  email: string | null;
+  signIn: (email: string, password: string) => Promise<string | null>;
+  signOut: () => Promise<void>;
+  orders: Order[];
+  ordersReady: boolean;
+  refreshOrders: () => Promise<void>;
+};
+
 const KEYS = {
-  products: "even.products.v1",
   cart: "even.cart.v1",
   user: "even.user.v1",
   orders: "even.orders.v1",
 };
+
+const PRODUCT_COLUMNS =
+  "id, name, price, category, image, description, material, dimensions, stock, visible, featured, created_at";
+
+type ProductRow = {
+  id: string;
+  name: string;
+  price: number | string;
+  category: string;
+  image: string;
+  description: string;
+  material: string;
+  dimensions: string;
+  stock: number;
+  visible: boolean;
+  featured: boolean;
+  created_at: string;
+};
+
+function toProduct(row: ProductRow): Product {
+  return {
+    id: row.id,
+    name: row.name,
+    price: Number(row.price),
+    category: row.category,
+    image: row.image,
+    description: row.description,
+    material: row.material,
+    dimensions: row.dimensions,
+    stock: row.stock,
+    visible: row.visible,
+    featured: row.featured,
+  };
+}
 
 function read<T>(key: string, fallback: T): T {
   try {
@@ -68,11 +115,30 @@ function write(key: string, value: unknown) {
   }
 }
 
+function orderError(message: string) {
+  const code = message.split(":")[0];
+  switch (code) {
+    case "out_of_stock":
+      return "אחד הפריטים אזל מהמלאי בינתיים. עדכנו את הכמות ונסו שוב.";
+    case "unknown_product":
+      return "אחד הפריטים כבר לא קיים בקטלוג. הסירו אותו מהסל.";
+    case "not_available":
+      return "אחד הפריטים הוסר מהחנות. הסירו אותו מהסל.";
+    case "empty_cart":
+      return "הסל ריק.";
+    case "invalid_customer":
+      return "חסרים פרטי משלוח.";
+    default:
+      return "לא הצלחנו לקלוט את ההזמנה. בדקו את החיבור ונסו שוב.";
+  }
+}
+
 type StoreValue = {
   products: Product[];
-  addProduct: (input: Omit<Product, "id">) => Product;
-  updateProduct: (id: string, patch: Partial<Product>) => void;
-  deleteProduct: (id: string) => void;
+  productsReady: boolean;
+  addProduct: (input: Omit<Product, "id">) => Promise<boolean>;
+  updateProduct: (id: string, patch: Partial<Product>) => Promise<boolean>;
+  deleteProduct: (id: string) => Promise<boolean>;
   cart: CartLine[];
   cartCount: number;
   subtotal: number;
@@ -85,7 +151,8 @@ type StoreValue = {
   updateProfile: (patch: Partial<User>) => void;
   signOut: () => void;
   orders: Order[];
-  placeOrder: (customer: Customer) => Order | null;
+  placeOrder: (customer: Customer) => Promise<OrderResult>;
+  admin: AdminValue;
   toast: string | null;
   notify: (message: string) => void;
 };
@@ -93,16 +160,20 @@ type StoreValue = {
 const StoreContext = createContext<StoreValue | null>(null);
 
 export function StoreProvider({ children }: { children: ReactNode }) {
-  const [products, setProducts] = useState<Product[]>(() =>
-    read(KEYS.products, seedProducts),
-  );
+  // First paint uses the baked-in catalogue; the fetch below replaces it.
+  const [products, setProducts] = useState<Product[]>(seedProducts);
+  const [productsReady, setProductsReady] = useState(false);
   const [cart, setCart] = useState<CartLine[]>(() => read(KEYS.cart, []));
   const [user, setUser] = useState<User | null>(() => read(KEYS.user, null));
   const [orders, setOrders] = useState<Order[]>(() => read(KEYS.orders, []));
+  const [adminOrders, setAdminOrders] = useState<Order[]>([]);
+  const [adminOrdersReady, setAdminOrdersReady] = useState(false);
+  const [adminSession, setAdminSession] = useState(false);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const toastTimer = useRef<number | undefined>(undefined);
 
-  useEffect(() => write(KEYS.products, products), [products]);
   useEffect(() => write(KEYS.cart, cart), [cart]);
   useEffect(() => write(KEYS.user, user), [user]);
   useEffect(() => write(KEYS.orders, orders), [orders]);
@@ -114,27 +185,124 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     toastTimer.current = window.setTimeout(() => setToast(null), 2600);
   }, []);
 
-  const addProduct = useCallback((input: Omit<Product, "id">) => {
-    const product: Product = {
-      ...input,
-      id: `p-${Date.now().toString(36)}`,
-    };
-    setProducts((current) => [product, ...current]);
-    return product;
+  const loadProducts = useCallback(async () => {
+    const { data, error } = await supabase
+      .from("products")
+      .select(PRODUCT_COLUMNS)
+      .order("created_at", { ascending: false });
+    if (error) return;
+    setProducts((data as ProductRow[]).map(toProduct));
+    setProductsReady(true);
   }, []);
 
-  const updateProduct = useCallback((id: string, patch: Partial<Product>) => {
-    setProducts((current) =>
-      current.map((product) =>
-        product.id === id ? { ...product, ...patch } : product,
-      ),
+  const refreshOrders = useCallback(async () => {
+    const { data, error } = await supabase
+      .from("orders")
+      .select("id, created_at, items, total, customer, status")
+      .order("created_at", { ascending: false });
+    if (error) return;
+    setAdminOrders(
+      (data as Record<string, unknown>[]).map((row) => ({
+        id: row.id as string,
+        createdAt: row.created_at as string,
+        items: row.items as OrderItem[],
+        total: Number(row.total),
+        customer: row.customer as Customer,
+        status: row.status as string,
+      })),
     );
+    setAdminOrdersReady(true);
   }, []);
 
-  const deleteProduct = useCallback((id: string) => {
-    setProducts((current) => current.filter((product) => product.id !== id));
-    setCart((current) => current.filter((line) => line.productId !== id));
-  }, []);
+  useEffect(() => {
+    void loadProducts();
+
+    supabase.auth.getSession().then(({ data }) => {
+      setAdminSession(Boolean(data.session));
+      setAdminEmail(data.session?.user.email ?? null);
+      setAuthReady(true);
+    });
+
+    const { data: subscription } = supabase.auth.onAuthStateChange(
+      (_event, session) => {
+        setAdminSession(Boolean(session));
+        setAdminEmail(session?.user.email ?? null);
+        setAuthReady(true);
+      },
+    );
+
+    return () => subscription.subscription.unsubscribe();
+  }, [loadProducts]);
+
+  useEffect(() => {
+    if (adminSession) {
+      void refreshOrders();
+      void loadProducts();
+    } else {
+      setAdminOrders([]);
+      setAdminOrdersReady(false);
+    }
+  }, [adminSession, refreshOrders, loadProducts]);
+
+  const addProduct = useCallback(
+    async (input: Omit<Product, "id">) => {
+      const { data, error } = await supabase
+        .from("products")
+        .insert({ ...input, id: `p-${Date.now().toString(36)}` })
+        .select(PRODUCT_COLUMNS)
+        .single();
+
+      if (error || !data) {
+        notify("לא הצלחנו לשמור את המוצר. נסו שוב.");
+        return false;
+      }
+
+      const product = toProduct(data as ProductRow);
+      setProducts((current) => [product, ...current]);
+      return true;
+    },
+    [notify],
+  );
+
+  const updateProduct = useCallback(
+    async (id: string, patch: Partial<Product>) => {
+      const changes: Record<string, unknown> = { ...patch };
+      delete changes.id;
+
+      const { data, error } = await supabase
+        .from("products")
+        .update(changes)
+        .eq("id", id)
+        .select(PRODUCT_COLUMNS)
+        .single();
+
+      if (error || !data) {
+        notify("העדכון לא נשמר. נסו שוב.");
+        return false;
+      }
+
+      const product = toProduct(data as ProductRow);
+      setProducts((current) =>
+        current.map((item) => (item.id === id ? product : item)),
+      );
+      return true;
+    },
+    [notify],
+  );
+
+  const deleteProduct = useCallback(
+    async (id: string) => {
+      const { error } = await supabase.from("products").delete().eq("id", id);
+      if (error) {
+        notify("המוצר לא נמחק. נסו שוב.");
+        return false;
+      }
+      setProducts((current) => current.filter((item) => item.id !== id));
+      setCart((current) => current.filter((line) => line.productId !== id));
+      return true;
+    },
+    [notify],
+  );
 
   const addToCart = useCallback(
     (productId: string, qty = 1) => {
@@ -191,6 +359,24 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
   const signOut = useCallback(() => setUser(null), []);
 
+  const adminSignIn = useCallback(
+    async (email: string, password: string) => {
+      const { error } = await supabase.auth.signInWithPassword({
+        email: email.trim(),
+        password,
+      });
+      if (error) return "פרטי הכניסה לא נכונים";
+      return null;
+    },
+    [],
+  );
+
+  const adminSignOut = useCallback(async () => {
+    await supabase.auth.signOut();
+    setAdminOrders([]);
+    setAdminOrdersReady(false);
+  }, []);
+
   const cartCount = useMemo(
     () => cart.reduce((total, line) => total + line.qty, 0),
     [cart],
@@ -206,42 +392,31 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   );
 
   const placeOrder = useCallback(
-    (customer: Customer) => {
-      const items: OrderItem[] = cart.flatMap((line) => {
-        const product = products.find((item) => item.id === line.productId);
-        if (!product) return [];
-        return [
-          {
-            productId: product.id,
-            name: product.name,
-            price: product.price,
-            qty: line.qty,
-            image: product.image,
-          },
-        ];
+    async (customer: Customer): Promise<OrderResult> => {
+      const items = cart.map((line) => ({
+        productId: line.productId,
+        qty: line.qty,
+      }));
+
+      if (items.length === 0) return { error: "הסל ריק." };
+
+      const { data: session } = await supabase.auth.getUser();
+      const { data, error } = await supabase.rpc("place_order", {
+        p_customer: customer,
+        p_items: items,
+        p_user: session.user?.id ?? null,
       });
 
-      if (items.length === 0) return null;
+      if (error || !data) {
+        return { error: orderError(error?.message ?? "") };
+      }
 
-      const order: Order = {
-        id: `EV-${Date.now().toString().slice(-6)}`,
-        createdAt: new Date().toISOString(),
-        items,
-        total: items.reduce((sum, item) => sum + item.price * item.qty, 0),
-        customer,
-        status: "בהכנה",
-      };
+      const order = data as Order;
 
       setOrders((current) => [order, ...current]);
-      setProducts((current) =>
-        current.map((product) => {
-          const line = items.find((item) => item.productId === product.id);
-          return line
-            ? { ...product, stock: Math.max(0, product.stock - line.qty) }
-            : product;
-        }),
-      );
       setCart([]);
+      void loadProducts();
+      if (adminSession) void refreshOrders();
 
       if (!user && customer.email) {
         setUser({
@@ -252,14 +427,38 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         });
       }
 
-      return order;
+      return { order };
     },
-    [cart, products, user],
+    [cart, user, adminSession, loadProducts, refreshOrders],
+  );
+
+  const admin = useMemo<AdminValue>(
+    () => ({
+      ready: authReady,
+      signedIn: adminSession,
+      email: adminEmail,
+      signIn: adminSignIn,
+      signOut: adminSignOut,
+      orders: adminOrders,
+      ordersReady: adminOrdersReady,
+      refreshOrders,
+    }),
+    [
+      authReady,
+      adminSession,
+      adminEmail,
+      adminSignIn,
+      adminSignOut,
+      adminOrders,
+      adminOrdersReady,
+      refreshOrders,
+    ],
   );
 
   const value = useMemo<StoreValue>(
     () => ({
       products,
+      productsReady,
       addProduct,
       updateProduct,
       deleteProduct,
@@ -276,11 +475,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       signOut,
       orders,
       placeOrder,
+      admin,
       toast,
       notify,
     }),
     [
       products,
+      productsReady,
       addProduct,
       updateProduct,
       deleteProduct,
@@ -297,6 +498,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       signOut,
       orders,
       placeOrder,
+      admin,
       toast,
       notify,
     ],

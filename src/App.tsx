@@ -6,6 +6,7 @@ import {
   Routes,
   useLocation,
 } from "react-router-dom";
+import AdminGate from "./components/AdminGate";
 import { SiteFooter, SiteHeader, Toast } from "./components/Layout";
 import Account from "./pages/Account";
 import Admin from "./pages/Admin";
@@ -60,7 +61,14 @@ export default function App() {
             <Route path="/product/:id" element={<ProductPage />} />
             <Route path="/cart" element={<Cart />} />
             <Route path="/account" element={<Account />} />
-            <Route path="/admin" element={<Admin />} />
+            <Route
+              path="/admin"
+              element={
+                <AdminGate>
+                  <Admin />
+                </AdminGate>
+              }
+            />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </main>

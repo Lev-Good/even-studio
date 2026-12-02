@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import { categories, productImages, type Product } from "../data/products";
-import { formatPrice } from "../lib/format";
+import { formatDate, formatPrice } from "../lib/format";
 import { Reveal } from "../lib/scroll";
 import { useStore } from "../lib/store";
 
@@ -219,7 +219,8 @@ function ProductEditor({
 }
 
 export default function Admin() {
-  const { products, addProduct, updateProduct, deleteProduct, notify } = useStore();
+  const { products, addProduct, updateProduct, deleteProduct, notify, admin } =
+    useStore();
   const [query, setQuery] = useState("");
   const [editorOpen, setEditorOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -249,25 +250,25 @@ export default function Admin() {
     setEditorOpen(true);
   };
 
-  const save = (draft: Product) => {
-    if (editingProduct) {
-      updateProduct(editingProduct.id, draft);
-      notify("המוצר עודכן");
-    } else {
-      addProduct({
-        name: draft.name,
-        price: draft.price,
-        category: draft.category,
-        image: draft.image,
-        description: draft.description,
-        material: draft.material,
-        dimensions: draft.dimensions,
-        stock: draft.stock,
-        visible: draft.visible,
-        featured: draft.featured,
-      });
-      notify("מוצר חדש נוסף לחנות");
-    }
+  const save = async (draft: Product) => {
+    const saved = editingProduct
+      ? await updateProduct(editingProduct.id, draft)
+      : await addProduct({
+          name: draft.name,
+          price: draft.price,
+          category: draft.category,
+          image: draft.image,
+          description: draft.description,
+          material: draft.material,
+          dimensions: draft.dimensions,
+          stock: draft.stock,
+          visible: draft.visible,
+          featured: draft.featured,
+        });
+
+    if (!saved) return;
+
+    notify(editingProduct ? "המוצר עודכן" : "מוצר חדש נוסף לחנות");
     setEditorOpen(false);
   };
 
@@ -278,7 +279,8 @@ export default function Admin() {
           <p className="eyebrow">ניהול</p>
           <h1 className="display page-title">החנות שלכם</h1>
           <p className="muted admin-head__note">
-            הוספה, עריכה והסתרה של מוצרים. השינויים נשמרים בדפדפן הזה.
+            הוספה, עריכה והסתרה של מוצרים. כל שינוי נשמר בבסיס הנתונים של
+            החנות ומופיע מיד אצל הגולשים.
           </p>
         </div>
         <button type="button" className="btn" onClick={openCreate}>
@@ -380,10 +382,10 @@ export default function Admin() {
                     <button
                       type="button"
                       className="danger"
-                      onClick={() => {
-                        deleteProduct(product.id);
+                      onClick={async () => {
+                        const removed = await deleteProduct(product.id);
                         setConfirmId(null);
-                        notify("המוצר נמחק");
+                        if (removed) notify("המוצר נמחק");
                       }}
                     >
                       מחיקה
@@ -407,9 +409,59 @@ export default function Admin() {
           </div>
         </div>
 
+        <section className="admin-panel admin-orders">
+          <div className="orders__head">
+            <h2 className="h3">הזמנות מהחנות</h2>
+            <span className="muted small">{admin.orders.length} סה״כ</span>
+          </div>
+
+          {!admin.ordersReady ? (
+            <p className="muted small admin-orders__empty">טוען הזמנות…</p>
+          ) : admin.orders.length === 0 ? (
+            <p className="muted small admin-orders__empty">
+              עוד לא התקבלו הזמנות. הזמנה חדשה תופיע כאן מיד.
+            </p>
+          ) : (
+            <div className="order-list">
+              {admin.orders.map((order) => (
+                <article className="order" key={order.id}>
+                  <div className="order__head">
+                    <div>
+                      <p className="order__id">{order.id}</p>
+                      <p className="muted small">
+                        {formatDate(order.createdAt)} · {order.customer.name}
+                      </p>
+                    </div>
+                    <span className="status">{order.status}</span>
+                  </div>
+                  <div className="order__items">
+                    {order.items.map((item) => (
+                      <div key={item.productId} className="order__item">
+                        <img src={item.image} alt={item.name} />
+                        <div>
+                          <p>{item.name}</p>
+                          <p className="muted small">
+                            {item.qty} × {formatPrice(item.price)}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="order__foot">
+                    <span className="muted small">
+                      {order.customer.email} · {order.customer.address}
+                    </span>
+                    <strong>{formatPrice(order.total)}</strong>
+                  </div>
+                </article>
+              ))}
+            </div>
+          )}
+        </section>
+
         <p className="fineprint admin-footnote">
-          הערה: הממשק פתוח לכל מי שמגיע לכתובת הזו, והנתונים מקומיים לדפדפן. לחיבור
-          לחנות אמיתית צריך שרת ואימות.
+          הכניסה לניהול מאומתת מול Supabase, וכל שמירה נבדקת מחדש מול בסיס
+          הנתונים. הקריאה בקטלוג פתוחה לכולם.
         </p>
       </div>
 

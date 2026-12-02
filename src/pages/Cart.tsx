@@ -23,6 +23,8 @@ export default function Cart() {
 
   const [stage, setStage] = useState<"cart" | "checkout">("cart");
   const [order, setOrder] = useState<Order | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
   const [form, setForm] = useState<Customer>({
     name: user?.name ?? "",
     email: user?.email ?? "",
@@ -43,13 +45,20 @@ export default function Cart() {
   const patch = (next: Partial<Customer>) =>
     setForm((current) => ({ ...current, ...next }));
 
-  const submit = (event: FormEvent) => {
+  const submit = async (event: FormEvent) => {
     event.preventDefault();
-    const placed = placeOrder(form);
-    if (placed) {
-      setOrder(placed);
+    setBusy(true);
+    setError("");
+    const result = await placeOrder(form);
+    setBusy(false);
+
+    if (result.order) {
+      setOrder(result.order);
       notify("ההזמנה נקלטה, תודה");
+      return;
     }
+
+    setError(result.error ?? "לא הצלחנו לקלוט את ההזמנה.");
   };
 
   if (order) {
@@ -230,8 +239,10 @@ export default function Cart() {
                   <span>הערה להזמנה (רשות)</span>
                   <textarea rows={3} placeholder="איסוף עצמי, הוראות לשליח…" />
                 </label>
+                {error && <p className="form-error">{error}</p>}
                 <p className="checkout-form__note">
-                  ההזמנה נשמרת באזור האישי בדפדפן הזה. אין סליקה אמיתית.
+                  ההזמנה נשלחת לסטודיו ונשמרת גם באזור האישי בדפדפן הזה. אין
+                  סליקה אמיתית — זו הזמנת דמו.
                 </p>
                 <button type="button" className="link" onClick={() => setStage("cart")}>
                   חזרה לסל
@@ -277,8 +288,13 @@ export default function Cart() {
               מעבר לתשלום
             </button>
           ) : (
-            <button type="submit" form="checkout-form" className="btn btn--full">
-              אישור הזמנה
+            <button
+              type="submit"
+              form="checkout-form"
+              className="btn btn--full"
+              disabled={busy}
+            >
+              {busy ? "שולח…" : "אישור הזמנה"}
             </button>
           )}
 
